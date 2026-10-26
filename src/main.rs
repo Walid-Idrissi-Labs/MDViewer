@@ -68,6 +68,11 @@ fn text_view(doc: Id) -> Id {
     unsafe { send0(kept(doc, c"editor"), c"documentView") }
 }
 
+/// The editor's font, at `zoom` times its usual size.
+fn editor_font(zoom: f64) -> Id {
+    unsafe { send2(class(c"NSFont"), c"monospacedSystemFontOfSize:weight:", 13.0 * zoom, 0.0f64) }
+}
+
 /// NSDocument -makeWindowControllers: one window, showing an opened file rendered and a new
 /// one ready to write.
 extern "C" fn make_window(doc: Id, _: Sel) {
@@ -80,8 +85,7 @@ extern "C" fn make_window(doc: Id, _: Sel) {
         if !opened.is_null() {
             send1::<Id, ()>(text, c"setString:", opened);
         }
-        let font: Id = send2(class(c"NSFont"), c"monospacedSystemFontOfSize:weight:", 13.0f64, 0.0f64);
-        send1::<Id, ()>(text, c"setFont:", font);
+        send1::<Id, ()>(text, c"setFont:", editor_font(1.0));
         keep(doc, c"editor", editor);
 
         let config: Id = send0(send0(send0(class(c"WKWebViewConfiguration"), c"alloc"), c"init"), c"autorelease");
@@ -142,6 +146,22 @@ extern "C" fn switch_mode(doc: Id, _: Sel, sender: Id) {
     let modes = kept(doc, c"modes");
     let mode: isize = unsafe { if sender == modes { send0(modes, c"selectedSegment") } else { send0(sender, c"tag") } };
     show(doc, mode == 1);
+}
+
+/// One step in (1) or out (-1) from `zoom`, by tenths from 50% to 300%; step 0 is actual size.
+fn next_zoom(zoom: f64, step: isize) -> f64 {
+    if step == 0 { 1.0 } else { ((zoom * 10.0).round() + step as f64).clamp(5.0, 30.0) / 10.0 }
+}
+
+/// View > Zoom In, Zoom Out and Actual Size, whose tags are 1, -1 and 0: the text of both
+/// modes. The web view's page zoom holds the level, so each window has its own.
+extern "C" fn zoom_text(doc: Id, _: Sel, sender: Id) {
+    unsafe {
+        let web = kept(doc, c"preview");
+        let zoom = next_zoom(send0(web, c"pageZoom"), send0(sender, c"tag"));
+        send1::<f64, ()>(web, c"setPageZoom:", zoom);
+        send1::<Id, ()>(text_view(doc), c"setFont:", editor_font(zoom));
+    }
 }
 
 /// WKNavigationDelegate: the preview shows only the page made for it. A click on a web or
@@ -222,6 +242,11 @@ fn menu_bar() -> Id {
     let view = submenu(bar, "View");
     item(view, "Write", c"switchMode:", "1");
     unsafe { send1::<isize, ()>(item(view, "Preview", c"switchMode:", "2"), c"setTag:", 1) };
+    unsafe { send1::<Id, ()>(view, c"addItem:", send0::<Id>(class(c"NSMenuItem"), c"separatorItem")) };
+    // zoomText:, as zoom: is the window's green button.
+    unsafe { send1::<isize, ()>(item(view, "Zoom In", c"zoomText:", "+"), c"setTag:", 1) };
+    unsafe { send1::<isize, ()>(item(view, "Zoom Out", c"zoomText:", "-"), c"setTag:", -1) };
+    item(view, "Actual Size", c"zoomText:", "0");
     bar
 }
 
@@ -249,6 +274,7 @@ fn main() {
                 (c"dataOfType:error:", file_data as *const c_void, c"@@:@^@"),
                 (c"makeWindowControllers", make_window as *const c_void, c"v@:"),
                 (c"switchMode:", switch_mode as *const c_void, c"v@:@"),
+                (c"zoomText:", zoom_text as *const c_void, c"v@:@"),
                 (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
             ],
         );
@@ -277,5 +303,16 @@ mod tests {
             assert!(html.contains(part), "{part} missing from {html}");
         }
         assert!(!html.contains("hidden"));
+    }
+
+    #[test]
+    fn zoom_steps_by_tenths_within_bounds() {
+        use super::next_zoom;
+        assert_eq!(next_zoom(1.0, 1), 1.1);
+        assert_eq!(next_zoom(next_zoom(1.0, 1), -1), 1.0); // no drift
+        assert_eq!(next_zoom(1.100000023841858, 1), 1.2); // a level read back with float error
+        assert_eq!(next_zoom(3.0, 1), 3.0);
+        assert_eq!(next_zoom(0.5, -1), 0.5);
+        assert_eq!(next_zoom(2.4, 0), 1.0);
     }
 }
