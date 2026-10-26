@@ -1,0 +1,281 @@
+//! MDViewer: a markdown file, raw in Write mode and rendered in Preview mode.
+//!
+//! AppKit's document architecture does the file work: New, Open, Save, the "Edited" mark and
+//! the prompt before unsaved changes are closed. Each document keeps two views, an NSTextView
+//! and a WKWebView, and its window shows one of them at a time.
+
+mod objc;
+
+use objc::*;
+use std::ffi::{CStr, c_void};
+use std::ptr::{null, null_mut};
+
+const UTF8: usize = 4; // NSUTF8StringEncoding
+
+/// The HTML page for a markdown text, in GitHub's flavor. Colors follow light and dark mode.
+fn page(markdown: &str) -> String {
+    use pulldown_cmark::{Options, Parser, html};
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_GFM
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS; // front matter stays out of the page
+    let mut out = String::from(STYLE);
+    html::push_html(&mut out, Parser::new_ext(markdown, options));
+    out
+}
+
+const STYLE: &str = r#"<!doctype html><meta charset="utf-8"><style>
+:root { color-scheme: light dark }
+body { font: 15px/1.6 -apple-system, sans-serif; max-width: 46em; margin: 0 auto; padding: 1em 2em }
+code, pre { font-family: ui-monospace, monospace; font-size: .9em; background: #8882; border-radius: 4px }
+code { padding: .1em .3em }
+pre { padding: 1em; overflow-x: auto }
+pre code { font-size: 1em; padding: 0; background: none }
+blockquote { margin-left: 0; padding-left: 1em; border-left: 3px solid #8886; opacity: .8 }
+table { border-collapse: collapse }
+th, td { border: 1px solid #8886; padding: .3em .7em }
+img { max-width: 100% }
+.footnote-definition p { display: inline }
+</style>
+"#;
+
+/// NSDocument -readFromData:ofType:error:, before the window exists: holds the text for it.
+extern "C" fn read_file(doc: Id, _: Sel, data: Id, _: Id, error: *mut Id) -> bool {
+    unsafe {
+        let text: Id = send0(send2(send0(class(c"NSString"), c"alloc"), c"initWithData:encoding:", data, UTF8), c"autorelease");
+        if text.is_null() {
+            // Not UTF-8: AppKit says the file can't be opened, and nothing is changed.
+            if !error.is_null() {
+                *error = send3(class(c"NSError"), c"errorWithDomain:code:userInfo:", ns("NSCocoaErrorDomain"), 261isize, null_mut::<c_void>()); // NSFileReadInapplicableStringEncodingError
+            }
+            return false;
+        }
+        // shortcut: a revert would read into this and leave the window showing the old text,
+        // which a save would then write back; refresh the editor here before adding File > Revert.
+        keep(doc, c"text", text);
+        true
+    }
+}
+
+/// NSDocument -dataOfType:error:, to save: the editor's text as UTF-8.
+extern "C" fn file_data(doc: Id, _: Sel, _: Id, _: *mut Id) -> Id {
+    unsafe { send1(send0(text_view(doc), c"string"), c"dataUsingEncoding:", UTF8) }
+}
+
+fn text_view(doc: Id) -> Id {
+    unsafe { send0(kept(doc, c"editor"), c"documentView") }
+}
+
+/// NSDocument -makeWindowControllers: one window, showing an opened file rendered and a new
+/// one ready to write.
+extern "C" fn make_window(doc: Id, _: Sel) {
+    unsafe {
+        let editor: Id = send0(class(c"NSTextView"), c"scrollableTextView");
+        let text: Id = send0(editor, c"documentView");
+        send1::<bool, ()>(text, c"setRichText:", false);
+        send1::<bool, ()>(text, c"setAllowsUndo:", true); // into the document's undo manager, which is how it knows it was edited
+        let opened = kept(doc, c"text");
+        if !opened.is_null() {
+            send1::<Id, ()>(text, c"setString:", opened);
+        }
+        let font: Id = send2(class(c"NSFont"), c"monospacedSystemFontOfSize:weight:", 13.0f64, 0.0f64);
+        send1::<Id, ()>(text, c"setFont:", font);
+        keep(doc, c"editor", editor);
+
+        let config: Id = send0(send0(send0(class(c"WKWebViewConfiguration"), c"alloc"), c"init"), c"autorelease");
+        send1::<bool, ()>(send0(config, c"defaultWebpagePreferences"), c"setAllowsContentJavaScript:", false); // a markdown file can carry scripts
+        let files: Id = send0(send0(send0(class(c"MDViewerFiles"), c"alloc"), c"init"), c"autorelease");
+        send2::<Id, Id, ()>(config, c"setURLSchemeHandler:forURLScheme:", files, ns("mdviewer"));
+        let preview: Id = send2(send0(class(c"WKWebView"), c"alloc"), c"initWithFrame:configuration:", Rect::default(), config);
+        send1::<Id, ()>(preview, c"setNavigationDelegate:", doc);
+        keep(doc, c"preview", preview);
+        send0::<()>(preview, c"release");
+
+        let labels = [ns("Write"), ns("Preview")];
+        let labels: Id = send2(class(c"NSArray"), c"arrayWithObjects:count:", labels.as_ptr(), labels.len());
+        // Select-one; with no target the action goes up the responder chain to the document.
+        let modes: Id = send4(class(c"NSSegmentedControl"), c"segmentedControlWithLabels:trackingMode:target:action:", labels, 0usize, null_mut::<c_void>(), sel(c"switchMode:"));
+        keep(doc, c"modes", modes);
+        let accessory: Id = send0(send0(send0(class(c"NSTitlebarAccessoryViewController"), c"alloc"), c"init"), c"autorelease");
+        send1::<Id, ()>(accessory, c"setView:", modes);
+        send1::<isize, ()>(accessory, c"setLayoutAttribute:", 2); // NSLayoutAttributeRight
+
+        let frame = Rect { x: 0.0, y: 0.0, w: 760.0, h: 640.0 };
+        // Titled, closable, miniaturizable and resizable; buffered.
+        let window: Id = send4(send0(class(c"NSWindow"), c"alloc"), c"initWithContentRect:styleMask:backing:defer:", frame, 15usize, 2usize, false);
+        send1::<bool, ()>(window, c"setReleasedWhenClosed:", false); // the window controller frees it
+        send1::<Id, ()>(window, c"addTitlebarAccessoryViewController:", accessory);
+        send0::<()>(window, c"center");
+        let controller: Id = send1(send0(class(c"NSWindowController"), c"alloc"), c"initWithWindow:", window);
+        send0::<()>(window, c"release");
+        send1::<Id, ()>(doc, c"addWindowController:", controller);
+        send0::<()>(controller, c"release");
+        show(doc, !opened.is_null());
+    }
+}
+
+/// Puts the editor (Write) or the rendered text (Preview) in the document's window.
+fn show(doc: Id, preview: bool) {
+    unsafe {
+        send1::<isize, ()>(kept(doc, c"modes"), c"setSelectedSegment:", preview as isize);
+        let window: Id = send0(doc, c"windowForSheet");
+        if preview {
+            let web = kept(doc, c"preview");
+            let html = page(&string(send0(text_view(doc), c"string")));
+            // Relative paths, such as images next to the file, resolve to "mdviewer:" URLs that
+            // `serve` answers: WebKit's sandbox can't read the folder of a page made from a string.
+            let folder = string(send0(send0(send0(doc, c"fileURL"), c"URLByDeletingLastPathComponent"), c"absoluteString"));
+            let base: Id = if folder.is_empty() { null_mut() } else { send1(class(c"NSURL"), c"URLWithString:", ns(&folder.replacen("file:", "mdviewer:", 1))) };
+            send2::<Id, Id, Id>(web, c"loadHTMLString:baseURL:", ns(&html), base);
+            send1::<Id, ()>(window, c"setContentView:", web);
+        } else {
+            send1::<Id, ()>(window, c"setContentView:", kept(doc, c"editor"));
+            send1::<Id, bool>(window, c"makeFirstResponder:", text_view(doc));
+        }
+    }
+}
+
+/// The Write/Preview switch, and the View menu's items, whose tags are 0 and 1.
+extern "C" fn switch_mode(doc: Id, _: Sel, sender: Id) {
+    let modes = kept(doc, c"modes");
+    let mode: isize = unsafe { if sender == modes { send0(modes, c"selectedSegment") } else { send0(sender, c"tag") } };
+    show(doc, mode == 1);
+}
+
+/// WKNavigationDelegate: the preview shows only the page made for it. A click on a web or
+/// mail link opens it in its usual app, one on a footnote moves within the page, and anything
+/// else (other links, redirects, web frames) is refused.
+extern "C" fn navigate(_: Id, _: Sel, web: Id, action: Id, decide: *mut Block) {
+    unsafe {
+        let url: Id = send0(send0(action, c"request"), c"URL");
+        let scheme = string(send0(url, c"scheme")).to_ascii_lowercase();
+        let allow = if send0::<isize>(action, c"navigationType") == 0 {
+            // WKNavigationTypeLinkActivated
+            if matches!(scheme.as_str(), "http" | "https" | "mailto") {
+                send1::<Id, bool>(send0(class(c"NSWorkspace"), c"sharedWorkspace"), c"openURL:", url);
+            }
+            let here = string(send0(send0(web, c"URL"), c"absoluteString"));
+            string(send0(url, c"absoluteString")).starts_with(&(here + "#"))
+        } else {
+            scheme == "about" || scheme == "mdviewer"
+        };
+        ((*decide).invoke)(decide, allow as isize); // WKNavigationActionPolicyCancel or Allow
+    }
+}
+
+/// WKURLSchemeHandler -webView:startURLSchemeTask: for the preview's "mdviewer:" URLs: the
+/// file at the URL's path.
+extern "C" fn serve(_: Id, _: Sel, _: Id, task: Id) {
+    unsafe {
+        let url: Id = send0(send0(task, c"request"), c"URL");
+        let data: Id = send1(class(c"NSData"), c"dataWithContentsOfFile:", send0::<Id>(url, c"path"));
+        if data.is_null() {
+            let error: Id = send3(class(c"NSError"), c"errorWithDomain:code:userInfo:", ns("NSCocoaErrorDomain"), 260isize, null_mut::<c_void>()); // NSFileReadNoSuchFileError
+            return send1(task, c"didFailWithError:", error);
+        }
+        // No MIME type: WebKit tells images apart by their content.
+        let response: Id = send4(send0(class(c"NSURLResponse"), c"alloc"), c"initWithURL:MIMEType:expectedContentLength:textEncodingName:", url, null_mut::<c_void>(), send0::<isize>(data, c"length"), null_mut::<c_void>());
+        send1::<Id, ()>(task, c"didReceiveResponse:", send0::<Id>(response, c"autorelease"));
+        send1::<Id, ()>(task, c"didReceiveData:", data);
+        send0::<()>(task, c"didFinish");
+    }
+}
+
+/// WKURLSchemeHandler -webView:stopURLSchemeTask:. `serve` finishes before returning, so
+/// there is never anything to stop.
+extern "C" fn stop(_: Id, _: Sel, _: Id, _: Id) {}
+
+fn item(menu: Id, title: &str, action: &CStr, key: &str) -> Id {
+    unsafe { send3(menu, c"addItemWithTitle:action:keyEquivalent:", ns(title), sel(action), ns(key)) }
+}
+
+fn submenu(bar: Id, title: &str) -> Id {
+    unsafe {
+        let menu: Id = send1(send0(class(c"NSMenu"), c"alloc"), c"initWithTitle:", ns(title));
+        let holder: Id = send3(bar, c"addItemWithTitle:action:keyEquivalent:", ns(title), null::<c_void>(), ns(""));
+        send1::<Id, ()>(holder, c"setSubmenu:", menu);
+        menu
+    }
+}
+
+/// Every action goes up the responder chain to what handles it: the text view (Edit), the
+/// document (Save, View), the app and its document controller (Quit, New, Open).
+fn menu_bar() -> Id {
+    let bar: Id = unsafe { send1(send0(class(c"NSMenu"), c"alloc"), c"initWithTitle:", ns("")) };
+    let app = submenu(bar, "MDViewer");
+    item(app, "Quit MDViewer", c"terminate:", "q");
+    let file = submenu(bar, "File");
+    item(file, "New", c"newDocument:", "n");
+    item(file, "Open…", c"openDocument:", "o");
+    item(file, "Close", c"performClose:", "w");
+    item(file, "Save…", c"saveDocument:", "s");
+    item(file, "Save As…", c"saveDocumentAs:", "S"); // capital S shows as ⇧⌘S
+    let edit = submenu(bar, "Edit");
+    item(edit, "Undo", c"undo:", "z");
+    item(edit, "Redo", c"redo:", "Z");
+    item(edit, "Cut", c"cut:", "x");
+    item(edit, "Copy", c"copy:", "c");
+    item(edit, "Paste", c"paste:", "v");
+    item(edit, "Select All", c"selectAll:", "a");
+    let view = submenu(bar, "View");
+    item(view, "Write", c"switchMode:", "1");
+    unsafe { send1::<isize, ()>(item(view, "Preview", c"switchMode:", "2"), c"setTag:", 1) };
+    bar
+}
+
+fn main() {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        // Raw markdown stays as typed: smart quotes and dashes would break code, tables and
+        // `---`. These are this app's own settings, not the system's.
+        let defaults: Id = send0(class(c"NSUserDefaults"), c"standardUserDefaults");
+        for key in [
+            "NSAutomaticQuoteSubstitutionEnabled",
+            "NSAutomaticDashSubstitutionEnabled",
+            "NSAutomaticSpellingCorrectionEnabled",
+            "NSAutomaticCapitalizationEnabled",
+            "NSAutomaticPeriodSubstitutionEnabled",
+        ] {
+            send2::<bool, Id, ()>(defaults, c"setBool:forKey:", false, ns(key));
+        }
+        // Info.plist names this class for markdown files, so AppKit makes one per open file.
+        subclass(
+            c"NSDocument",
+            c"MDViewerDocument",
+            &[
+                (c"readFromData:ofType:error:", read_file as *const c_void, c"B@:@@^@"),
+                (c"dataOfType:error:", file_data as *const c_void, c"@@:@^@"),
+                (c"makeWindowControllers", make_window as *const c_void, c"v@:"),
+                (c"switchMode:", switch_mode as *const c_void, c"v@:@"),
+                (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
+            ],
+        );
+        // Its own class: the web view keeps its scheme handler, and a document there would never be freed.
+        subclass(
+            c"NSObject",
+            c"MDViewerFiles",
+            &[
+                (c"webView:startURLSchemeTask:", serve as *const c_void, c"v@:@@"),
+                (c"webView:stopURLSchemeTask:", stop as *const c_void, c"v@:@@"),
+            ],
+        );
+        let app: Id = send0(class(c"NSApplication"), c"sharedApplication");
+        send1::<Id, ()>(app, c"setMainMenu:", menu_bar());
+        objc_autoreleasePoolPop(pool);
+        send0::<()>(app, c"run");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn renders_github_markdown_without_front_matter() {
+        let html = super::page("---\ntitle: hidden\n---\n# Title\n\n| a |\n|---|\n| b |\n\n- [x] done\n\n~~gone~~\n");
+        for part in ["<h1>Title</h1>", "<td>b</td>", "type=\"checkbox\"", "<del>gone</del>"] {
+            assert!(html.contains(part), "{part} missing from {html}");
+        }
+        assert!(!html.contains("hidden"));
+    }
+}
