@@ -7,8 +7,9 @@ export MACOSX_DEPLOYMENT_TARGET=11.0 # LSMinimumSystemVersion in Info.plist
 
 cargo build --release
 app=MDViewer.app/Contents
-mkdir -p $app/MacOS
+mkdir -p $app/MacOS $app/Resources
 rm -f $app/MacOS/mdviewer # a running copy keeps the file it was started from
 cp target/release/mdviewer $app/MacOS/
 cp Info.plist $app/
+cp assets/MDViewer.icns $app/Resources/
 codesign --force --sign - MDViewer.app
