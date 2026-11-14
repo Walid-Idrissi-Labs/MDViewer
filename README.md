@@ -9,11 +9,15 @@
 MDViewer is a native macOS app written in Rust. It calls AppKit and WebKit directly, so the
 whole app builds and signs in one short step. There is no Electron and no web server.
 
-![MDViewer showing a Markdown preview in dark mode](assets/screenshots/v0.1.0.png)
+| Dark | Light |
+| --- | --- |
+| ![MDViewer in dark mode](assets/screenshots/dark.png) | ![MDViewer in light mode](assets/screenshots/light.png) |
 
 ## Features
 
 - Write and Preview in one window, with a switch in the title bar.
+- Light and dark mode. Use the sun or moon button next to Write and Preview, or the
+  MDViewer menu. The app and the rendered page change together.
 - GitHub-flavored Markdown: tables, task lists, footnotes, strikethrough and YAML front
   matter. Front matter is hidden from the rendered page.
 - Zoom the text of both modes with Command-Plus, Command-Minus and Command-0.
@@ -42,6 +46,9 @@ app locally.
 Open any `.md` or `.markdown` file with MDViewer, or drag it onto the icon. To make MDViewer
 the default app for Markdown files, select a file in Finder, press Command-I, and choose
 MDViewer under "Open with".
+
+Switch between Write and Preview with the control in the title bar, the View menu, or
+Command-1 and Command-2.
 
 ## License
 
