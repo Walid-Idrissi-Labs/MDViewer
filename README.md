@@ -23,6 +23,8 @@ whole app builds and signs in one short step. There is no Electron and no web se
 - Zoom the text of both modes with Command-Plus, Command-Minus and Command-0.
 - Native documents. AppKit handles open, save, undo and the prompt before unsaved changes
   are closed. Markdown files open from Finder.
+- Unsaved changes show a `*` before the file name in the title bar, next to the standard
+  macOS dot, and closing or quitting asks to save.
 - No JavaScript in previews, so a Markdown file cannot run scripts.
 - A small binary. Release builds are a few hundred kilobytes.
 

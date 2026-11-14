@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
+    fn objc_msgSendSuper();
     fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
     fn objc_registerClassPair(cls: Id);
     fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> bool;
@@ -72,6 +73,21 @@ send!(send1, a: A);
 send!(send2, a: A, b: B);
 send!(send3, a: A, b: B, c: C);
 send!(send4, a: A, b: B, c: C, d: D);
+
+/// The receiver and superclass `objc_msgSendSuper` needs.
+#[repr(C)]
+pub struct Super {
+    pub receiver: Id,
+    pub superclass: Id,
+}
+
+/// Sends a message to an object's superclass implementation.
+pub unsafe fn send_super1<A, R>(sup: &Super, s: &CStr, a: A) -> R {
+    unsafe {
+        let f: unsafe extern "C" fn(*const Super, Sel, A) -> R = std::mem::transmute(objc_msgSendSuper as unsafe extern "C" fn());
+        f(sup, sel(s), a)
+    }
+}
 
 /// An autoreleased NSString.
 pub fn ns(s: &str) -> Id {

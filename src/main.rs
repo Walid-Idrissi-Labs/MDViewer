@@ -131,7 +131,7 @@ extern "C" fn make_window(doc: Id, _: Sel) {
 
         let frame = Rect { x: 0.0, y: 0.0, w: 760.0, h: 640.0 };
         // Titled, closable, miniaturizable and resizable; buffered.
-        let window: Id = send4(send0(class(c"NSWindow"), c"alloc"), c"initWithContentRect:styleMask:backing:defer:", frame, 15usize, 2usize, false);
+        let window: Id = send4(send0(class(c"MDViewerWindow"), c"alloc"), c"initWithContentRect:styleMask:backing:defer:", frame, 15usize, 2usize, false);
         send1::<bool, ()>(window, c"setReleasedWhenClosed:", false); // the window controller frees it
         send1::<Id, ()>(window, c"addTitlebarAccessoryViewController:", accessory);
         send0::<()>(window, c"center");
@@ -226,6 +226,19 @@ extern "C" fn toggle_appearance(actions: Id, _: Sel, _: Id) {
         for i in 0..send0::<usize>(lights, c"count") {
             set_light_button(send1(lights, c"objectAtIndex:", i), !dark);
         }
+    }
+}
+
+/// The close button already shows a dot for unsaved changes; the title gets a "* " too.
+extern "C" fn window_set_edited(window: Id, _: Sel, edited: bool) {
+    unsafe {
+        send_super1::<bool, ()>(&Super { receiver: window, superclass: class(c"NSWindow") }, c"setDocumentEdited:", edited);
+        let title = string(send0(window, c"title"));
+        let name = title.strip_prefix("* ").unwrap_or(&title);
+        let marked = if edited { format!("* {name}") } else { name.to_string() };
+        // shortcut: renaming an edited document from the title bar clears the star until the
+        // next edit; a setTitle: override would keep it.
+        send1::<Id, ()>(window, c"setTitle:", ns(&marked));
     }
 }
 
@@ -372,6 +385,11 @@ fn main() {
                 (c"zoomText:", zoom_text as *const c_void, c"v@:@"),
                 (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
             ],
+        );
+        subclass(
+            c"NSWindow",
+            c"MDViewerWindow",
+            &[(c"setDocumentEdited:", window_set_edited as *const c_void, c"v@:B")],
         );
         subclass(
             c"NSObject",
