@@ -16,6 +16,14 @@ pub struct Rect {
     pub h: f64,
 }
 
+/// NSSize.
+#[repr(C)]
+#[derive(Default)]
+pub struct Size {
+    pub w: f64,
+    pub h: f64,
+}
+
 /// The start of a block's memory: enough to call one that takes an NSInteger.
 #[repr(C)]
 pub struct Block {

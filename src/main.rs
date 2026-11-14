@@ -102,8 +102,27 @@ extern "C" fn make_window(doc: Id, _: Sel) {
         // Select-one; with no target the action goes up the responder chain to the document.
         let modes: Id = send4(class(c"NSSegmentedControl"), c"segmentedControlWithLabels:trackingMode:target:action:", labels, 0usize, null_mut::<c_void>(), sel(c"switchMode:"));
         keep(doc, c"modes", modes);
+
+        // The Light Mode switch sits beside Write/Preview, in a stack view whose insets keep
+        // both a little away from the window's corner.
+        let actions = app_actions();
+        let toggle: Id = send3(class(c"NSButton"), c"buttonWithTitle:target:action:", ns("Light"), actions, sel(c"toggleAppearance:"));
+        send1::<isize, ()>(toggle, c"setButtonType:", 3); // NSSwitchButton
+        send1::<isize, ()>(toggle, c"setState:", (!is_dark()) as isize);
+        // shortcut: a closed window's switch stays in this list until quit; harmless, it is
+        // a small view and the list is only read on a toggle.
+        send1::<Id, ()>(kept(actions, c"lights"), c"addObject:", toggle);
+        let views = [modes, toggle];
+        let views: Id = send2(class(c"NSArray"), c"arrayWithObjects:count:", views.as_ptr(), views.len());
+        let stack: Id = send1(class(c"NSStackView"), c"stackViewWithViews:", views);
+        send1::<isize, ()>(stack, c"setOrientation:", 0); // horizontal
+        send1::<f64, ()>(stack, c"setSpacing:", 8.0);
+        send1::<EdgeInsets, ()>(stack, c"setEdgeInsets:", EdgeInsets { top: 2.0, left: 4.0, bottom: 2.0, right: 10.0 });
+        send0::<()>(stack, c"layoutSubtreeIfNeeded");
+        send1::<Size, ()>(stack, c"setFrameSize:", send0::<Size>(stack, c"fittingSize"));
+
         let accessory: Id = send0(send0(send0(class(c"NSTitlebarAccessoryViewController"), c"alloc"), c"init"), c"autorelease");
-        send1::<Id, ()>(accessory, c"setView:", modes);
+        send1::<Id, ()>(accessory, c"setView:", stack);
         send1::<isize, ()>(accessory, c"setLayoutAttribute:", 2); // NSLayoutAttributeRight
 
         let frame = Rect { x: 0.0, y: 0.0, w: 760.0, h: 640.0 };
@@ -137,6 +156,62 @@ fn show(doc: Id, preview: bool) {
         } else {
             send1::<Id, ()>(window, c"setContentView:", kept(doc, c"editor"));
             send1::<Id, bool>(window, c"makeFirstResponder:", text_view(doc));
+        }
+    }
+}
+
+/// NSEdgeInsets, laid out like NSSize's four CGFloat fields.
+#[repr(C)]
+struct EdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+fn is_dark() -> bool {
+    unsafe {
+        let app = send0(class(c"NSApplication"), c"sharedApplication");
+        string(send0(send0(app, c"effectiveAppearance"), c"name")).contains("Dark")
+    }
+}
+
+/// Applies `dark` to every window of the app, previews included.
+fn apply_appearance(dark: bool) {
+    let name = if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" };
+    unsafe {
+        let appearance: Id = send1(class(c"NSAppearance"), c"appearanceNamed:", ns(name));
+        send1::<Id, ()>(send0(class(c"NSApplication"), c"sharedApplication"), c"setAppearance:", appearance);
+    }
+}
+
+fn app_actions() -> Id {
+    unsafe {
+        let app = send0(class(c"NSApplication"), c"sharedApplication");
+        let actions = kept(app, c"actions");
+        if actions.is_null() {
+            let actions: Id = send0(send0(class(c"MDViewerActions"), c"alloc"), c"init");
+            keep(app, c"actions", actions);
+            send0::<()>(actions, c"release");
+            let lights: Id = send0(send0(class(c"NSMutableArray"), c"alloc"), c"init");
+            keep(actions, c"lights", lights);
+            send0::<()>(lights, c"release");
+            return actions;
+        }
+        actions
+    }
+}
+
+/// The app menu's Light Mode item and the switches: all show the same state.
+extern "C" fn toggle_appearance(actions: Id, _: Sel, _: Id) {
+    let dark = !is_dark();
+    apply_appearance(dark);
+    unsafe {
+        let light = !dark as isize;
+        send1::<isize, ()>(kept(actions, c"lightItem"), c"setState:", light);
+        let lights = kept(actions, c"lights");
+        for i in 0..send0::<usize>(lights, c"count") {
+            send1::<isize, ()>(send1(lights, c"objectAtIndex:", i), c"setState:", light);
         }
     }
 }
@@ -222,9 +297,16 @@ fn submenu(bar: Id, title: &str) -> Id {
 
 /// Every action goes up the responder chain to what handles it: the text view (Edit), the
 /// document (Save, View), the app and its document controller (Quit, New, Open).
-fn menu_bar() -> Id {
+fn menu_bar(actions: Id) -> Id {
     let bar: Id = unsafe { send1(send0(class(c"NSMenu"), c"alloc"), c"initWithTitle:", ns("")) };
     let app = submenu(bar, "MDViewer");
+    let light = item(app, "Light Mode", c"toggleAppearance:", "");
+    unsafe {
+        send1::<Id, ()>(light, c"setTarget:", actions);
+        send1::<isize, ()>(light, c"setState:", (!is_dark()) as isize);
+        send1::<Id, ()>(app, c"addItem:", send0::<Id>(class(c"NSMenuItem"), c"separatorItem"));
+    }
+    keep(actions, c"lightItem", light);
     item(app, "Quit MDViewer", c"terminate:", "q");
     let file = submenu(bar, "File");
     item(file, "New", c"newDocument:", "n");
@@ -278,6 +360,11 @@ fn main() {
                 (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
             ],
         );
+        subclass(
+            c"NSObject",
+            c"MDViewerActions",
+            &[(c"toggleAppearance:", toggle_appearance as *const c_void, c"v@:@")],
+        );
         // Its own class: the web view keeps its scheme handler, and a document there would never be freed.
         subclass(
             c"NSObject",
@@ -288,7 +375,7 @@ fn main() {
             ],
         );
         let app: Id = send0(class(c"NSApplication"), c"sharedApplication");
-        send1::<Id, ()>(app, c"setMainMenu:", menu_bar());
+        send1::<Id, ()>(app, c"setMainMenu:", menu_bar(app_actions()));
         objc_autoreleasePoolPop(pool);
         send0::<()>(app, c"run");
     }
