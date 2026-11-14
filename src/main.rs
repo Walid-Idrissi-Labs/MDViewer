@@ -103,15 +103,19 @@ extern "C" fn make_window(doc: Id, _: Sel) {
         let modes: Id = send4(class(c"NSSegmentedControl"), c"segmentedControlWithLabels:trackingMode:target:action:", labels, 0usize, null_mut::<c_void>(), sel(c"switchMode:"));
         keep(doc, c"modes", modes);
 
-        // The Light Mode switch sits beside Write/Preview, in a stack view whose insets keep
-        // both a little away from the window's corner.
+        // The sun/moon light-mode button sits beside Write/Preview, in a stack view whose
+        // insets keep both a little away from the window's corner.
         let actions = app_actions();
-        let toggle: Id = send3(class(c"NSButton"), c"buttonWithTitle:target:action:", ns("Light"), actions, sel(c"toggleAppearance:"));
-        send1::<isize, ()>(toggle, c"setButtonType:", 3); // NSSwitchButton
-        send1::<isize, ()>(toggle, c"setState:", (!is_dark()) as isize);
-        // shortcut: a closed window's switch stays in this list until quit; harmless, it is
+        let toggle: Id = send0(send0(class(c"NSButton"), c"alloc"), c"init");
+        send1::<bool, ()>(toggle, c"setBordered:", false);
+        send1::<isize, ()>(toggle, c"setImagePosition:", 1); // NSImageOnly
+        send1::<Id, ()>(toggle, c"setTarget:", actions);
+        send1::<*const c_void, ()>(toggle, c"setAction:", sel(c"toggleAppearance:"));
+        set_light_button(toggle, !is_dark());
+        // shortcut: a closed window's button stays in this list until quit; harmless, it is
         // a small view and the list is only read on a toggle.
         send1::<Id, ()>(kept(actions, c"lights"), c"addObject:", toggle);
+        send0::<()>(toggle, c"release");
         let views = [modes, toggle];
         let views: Id = send2(class(c"NSArray"), c"arrayWithObjects:count:", views.as_ptr(), views.len());
         let stack: Id = send1(class(c"NSStackView"), c"stackViewWithViews:", views);
@@ -202,16 +206,25 @@ fn app_actions() -> Id {
     }
 }
 
-/// The app menu's Light Mode item and the switches: all show the same state.
+/// A sun for light mode and a moon for dark, from SF Symbols: no image file to ship.
+fn set_light_button(button: Id, light: bool) {
+    unsafe {
+        let symbol = ns(if light { "sun.max" } else { "moon" });
+        let image: Id = send2(class(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", symbol, ns(if light { "Light mode" } else { "Dark mode" }));
+        send1::<Id, ()>(button, c"setImage:", image);
+        send1::<Id, ()>(button, c"setToolTip:", ns(if light { "Switch to dark mode" } else { "Switch to light mode" }));
+    }
+}
+
+/// The app menu's Light Mode item and the buttons: all show the same state.
 extern "C" fn toggle_appearance(actions: Id, _: Sel, _: Id) {
     let dark = !is_dark();
     apply_appearance(dark);
     unsafe {
-        let light = !dark as isize;
-        send1::<isize, ()>(kept(actions, c"lightItem"), c"setState:", light);
+        send1::<isize, ()>(kept(actions, c"lightItem"), c"setState:", (!dark) as isize);
         let lights = kept(actions, c"lights");
         for i in 0..send0::<usize>(lights, c"count") {
-            send1::<isize, ()>(send1(lights, c"objectAtIndex:", i), c"setState:", light);
+            set_light_button(send1(lights, c"objectAtIndex:", i), !dark);
         }
     }
 }
