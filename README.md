@@ -1,0 +1,48 @@
+<p align="center">
+  <img src="assets/icon.png" width="120" alt="MDViewer icon">
+</p>
+
+<h1 align="center">MDViewer</h1>
+
+<p align="center">A small, fast Markdown viewer and editor for macOS.</p>
+
+MDViewer is a native macOS app written in Rust. It calls AppKit and WebKit directly, so the
+whole app builds and signs in one short step. There is no Electron and no web server.
+
+![MDViewer showing a Markdown preview in dark mode](assets/screenshots/v0.1.0.png)
+
+## Features
+
+- Write and Preview in one window, with a switch in the title bar.
+- GitHub-flavored Markdown: tables, task lists, footnotes, strikethrough and YAML front
+  matter. Front matter is hidden from the rendered page.
+- Zoom the text of both modes with Command-Plus, Command-Minus and Command-0.
+- Native documents. AppKit handles open, save, undo and the prompt before unsaved changes
+  are closed. Markdown files open from Finder.
+- No JavaScript in previews, so a Markdown file cannot run scripts.
+- A small binary. Release builds are a few hundred kilobytes.
+
+## Requirements
+
+macOS 11 or later. To build, install Rust with [rustup](https://rustup.rs). The Xcode command
+line tools provide the linker and `codesign`.
+
+## Build
+
+```sh
+./build.sh
+open MDViewer.app
+```
+
+`build.sh` builds a release binary, puts it in `MDViewer.app`, copies the icon and signs the
+app locally.
+
+## Use
+
+Open any `.md` or `.markdown` file with MDViewer, or drag it onto the icon. To make MDViewer
+the default app for Markdown files, select a file in Finder, press Command-I, and choose
+MDViewer under "Open with".
+
+## License
+
+MIT. See [LICENSE](LICENSE).
