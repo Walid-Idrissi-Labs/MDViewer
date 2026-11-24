@@ -2,7 +2,7 @@
 //!
 //! AppKit's document architecture does the file work: New, Open, Save, the "Edited" mark and
 //! the prompt before unsaved changes are closed. Each document keeps two views, an NSTextView
-//! and a WKWebView, and its window shows one of them at a time.
+//! and a WKWebView, inside a split view that shows either one or both side by side.
 
 mod objc;
 
@@ -86,6 +86,7 @@ extern "C" fn make_window(doc: Id, _: Sel) {
             send1::<Id, ()>(text, c"setString:", opened);
         }
         send1::<Id, ()>(text, c"setFont:", editor_font(1.0));
+        send1::<Id, ()>(text, c"setDelegate:", doc); // textDidChange: refreshes a split preview
         keep(doc, c"editor", editor);
 
         let config: Id = send0(send0(send0(class(c"WKWebViewConfiguration"), c"alloc"), c"init"), c"autorelease");
@@ -97,13 +98,31 @@ extern "C" fn make_window(doc: Id, _: Sel) {
         keep(doc, c"preview", preview);
         send0::<()>(preview, c"release");
 
-        let labels = [ns("Write"), ns("Preview")];
+        // Both panes stay in the split view: Write and Preview hide the other one, so the
+        // divider keeps the place the user dragged it to.
+        let split: Id = send1(send0(class(c"MDViewerSplit"), c"alloc"), c"initWithFrame:", Rect::default());
+        send1::<bool, ()>(split, c"setVertical:", true);
+        send1::<isize, ()>(split, c"setDividerStyle:", 1); // thick: the system draws the handle dot
+        send1::<Id, ()>(split, c"addArrangedSubview:", editor);
+        send1::<Id, ()>(split, c"addArrangedSubview:", preview);
+        // InVisibleRect: the area follows the split view as the window resizes.
+        let area: Id = send4(send0(class(c"NSTrackingArea"), c"alloc"), c"initWithRect:options:owner:userInfo:", Rect::default(), 0x123usize, split, null_mut::<c_void>()); // entered/exited, moved, in key window, in visible rect
+        send1::<Id, ()>(split, c"addTrackingArea:", area);
+        send0::<()>(area, c"release");
+        keep(doc, c"split", split);
+        send0::<()>(split, c"release");
+
+        let labels = [ns("Write"), ns(""), ns("Preview")];
         let labels: Id = send2(class(c"NSArray"), c"arrayWithObjects:count:", labels.as_ptr(), labels.len());
         // Select-one; with no target the action goes up the responder chain to the document.
         let modes: Id = send4(class(c"NSSegmentedControl"), c"segmentedControlWithLabels:trackingMode:target:action:", labels, 0usize, null_mut::<c_void>(), sel(c"switchMode:"));
+        let icon: Id = send2(class(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns("rectangle.split.2x1"), ns("Split view"));
+        send2::<Id, isize, ()>(modes, c"setImage:forSegment:", icon, 1);
+        send2::<f64, isize, ()>(modes, c"setWidth:forSegment:", 30.0, 1);
+        send2::<Id, isize, ()>(modes, c"setToolTip:forSegment:", ns("Split view"), 1);
         keep(doc, c"modes", modes);
 
-        // The sun/moon light-mode button sits beside Write/Preview, in a stack view whose
+        // The sun/moon light-mode button sits beside the mode switch, in a stack view whose
         // insets keep both a little away from the window's corner.
         let actions = app_actions();
         let toggle: Id = send0(send0(class(c"NSButton"), c"alloc"), c"init");
@@ -139,29 +158,114 @@ extern "C" fn make_window(doc: Id, _: Sel) {
         send0::<()>(window, c"release");
         send1::<Id, ()>(doc, c"addWindowController:", controller);
         send0::<()>(controller, c"release");
-        show(doc, !opened.is_null());
+        show_mode(doc, if opened.is_null() { 0 } else { 2 });
     }
 }
 
-/// Puts the editor (Write) or the rendered text (Preview) in the document's window.
-fn show(doc: Id, preview: bool) {
+/// Loads the editor's text into the preview web view.
+fn load_preview(doc: Id) {
     unsafe {
-        send1::<isize, ()>(kept(doc, c"modes"), c"setSelectedSegment:", preview as isize);
+        let web = kept(doc, c"preview");
+        let html = page(&string(send0(text_view(doc), c"string")));
+        // Relative paths, such as images next to the file, resolve to "mdviewer:" URLs that
+        // `serve` answers: WebKit's sandbox can't read the folder of a page made from a string.
+        let folder = string(send0(send0(send0(doc, c"fileURL"), c"URLByDeletingLastPathComponent"), c"absoluteString"));
+        let base: Id = if folder.is_empty() { null_mut() } else { send1(class(c"NSURL"), c"URLWithString:", ns(&folder.replacen("file:", "mdviewer:", 1))) };
+        send2::<Id, Id, Id>(web, c"loadHTMLString:baseURL:", ns(&html), base);
+    }
+}
+
+/// Puts the editor (0), the rendered text (2), or both side by side (1) in the window.
+fn show_mode(doc: Id, mode: isize) {
+    unsafe {
+        send1::<isize, ()>(kept(doc, c"modes"), c"setSelectedSegment:", mode);
+        if mode != 0 {
+            load_preview(doc);
+        }
+        let split = kept(doc, c"split");
+        send1::<bool, ()>(kept(doc, c"editor"), c"setHidden:", mode == 2);
+        send1::<bool, ()>(kept(doc, c"preview"), c"setHidden:", mode == 0);
         let window: Id = send0(doc, c"windowForSheet");
-        if preview {
-            let web = kept(doc, c"preview");
-            let html = page(&string(send0(text_view(doc), c"string")));
-            // Relative paths, such as images next to the file, resolve to "mdviewer:" URLs that
-            // `serve` answers: WebKit's sandbox can't read the folder of a page made from a string.
-            let folder = string(send0(send0(send0(doc, c"fileURL"), c"URLByDeletingLastPathComponent"), c"absoluteString"));
-            let base: Id = if folder.is_empty() { null_mut() } else { send1(class(c"NSURL"), c"URLWithString:", ns(&folder.replacen("file:", "mdviewer:", 1))) };
-            send2::<Id, Id, Id>(web, c"loadHTMLString:baseURL:", ns(&html), base);
-            send1::<Id, ()>(window, c"setContentView:", web);
-        } else {
-            send1::<Id, ()>(window, c"setContentView:", kept(doc, c"editor"));
+        send1::<Id, ()>(window, c"setContentView:", split);
+        send0::<()>(split, c"adjustSubviews");
+        // The first split starts centred; later ones keep where the divider was dragged.
+        if mode == 1 && kept(doc, c"splitCentred").is_null() {
+            let bounds: Rect = send0(split, c"bounds");
+            if bounds.w > 0.0 {
+                send2::<f64, isize, ()>(split, c"setPosition:ofDividerAtIndex:", bounds.w / 2.0, 0);
+                keep(doc, c"splitCentred", ns("1"));
+            }
+        }
+        if mode == 0 {
             send1::<Id, bool>(window, c"makeFirstResponder:", text_view(doc));
         }
     }
+}
+
+/// NSTextViewDelegate: keeps a visible split preview in step with the editor.
+/// shortcut: reloads the whole page on every keystroke; debounce if large documents stutter.
+extern "C" fn text_changed(doc: Id, _: Sel, _: Id) {
+    unsafe {
+        if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") == 1 {
+            load_preview(doc);
+        }
+    }
+}
+
+/// NSView -drawDividerInRect: for MDViewerSplit: the system divider, plus an accent grip
+/// while the pointer is over the divider.
+extern "C" fn draw_divider(view: Id, _: Sel, rect: Rect) {
+    unsafe {
+        send_super1::<Rect, ()>(&Super { receiver: view, superclass: class(c"NSSplitView") }, c"drawDividerInRect:", rect);
+        if kept(view, c"hover").is_null() {
+            return;
+        }
+        let width = rect.w.min(4.0).max(2.0);
+        let height = 36.0f64.min(rect.h - 8.0);
+        if height <= 0.0 {
+            return;
+        }
+        let grip = Rect { x: rect.x + (rect.w - width) / 2.0, y: rect.y + (rect.h - height) / 2.0, w: width, h: height };
+        let path: Id = send3(class(c"NSBezierPath"), c"bezierPathWithRoundedRect:xRadius:yRadius:", grip, width / 2.0, width / 2.0);
+        send0::<()>(send0(class(c"NSColor"), c"controlAccentColor"), c"setFill");
+        send0::<()>(path, c"fill");
+    }
+}
+
+fn set_hover(split: Id, over: bool) {
+    unsafe {
+        if kept(split, c"hover").is_null() == !over {
+            return;
+        }
+        keep(split, c"hover", if over { ns("1") } else { null_mut() });
+        send1::<bool, ()>(split, c"setNeedsDisplay:", true);
+    }
+}
+
+/// NSView -mouseMoved: on MDViewerSplit. Only the divider counts, with a forgiving margin.
+extern "C" fn split_mouse_moved(view: Id, _: Sel, event: Id) {
+    unsafe {
+        let views: Id = send0(view, c"subviews");
+        if send0::<usize>(views, c"count") < 2 {
+            return set_hover(view, false);
+        }
+        let left: Id = send1(views, c"objectAtIndex:", 0usize);
+        let right: Id = send1(views, c"objectAtIndex:", 1usize);
+        if send0::<bool>(left, c"isHidden") || send0::<bool>(right, c"isHidden") {
+            return set_hover(view, false);
+        }
+        let point: Point = send0(event, c"locationInWindow");
+        let local: Point = send2(view, c"convertPoint:fromView:", point, null_mut::<c_void>());
+        let left_frame: Rect = send0(left, c"frame");
+        let right_frame: Rect = send0(right, c"frame");
+        let divider = (left_frame.x + left_frame.w + right_frame.x) / 2.0;
+        set_hover(view, (local.x - divider).abs() <= 8.0);
+    }
+}
+
+/// NSView -mouseExited: on MDViewerSplit.
+extern "C" fn split_mouse_exited(view: Id, _: Sel, _: Id) {
+    set_hover(view, false);
 }
 
 /// NSEdgeInsets, laid out like NSSize's four CGFloat fields.
@@ -242,11 +346,11 @@ extern "C" fn window_set_edited(window: Id, _: Sel, edited: bool) {
     }
 }
 
-/// The Write/Preview switch, and the View menu's items, whose tags are 0 and 1.
+/// The Write/Split/Preview switch, and the View menu's items, whose tags are 0, 1 and 2.
 extern "C" fn switch_mode(doc: Id, _: Sel, sender: Id) {
     let modes = kept(doc, c"modes");
     let mode: isize = unsafe { if sender == modes { send0(modes, c"selectedSegment") } else { send0(sender, c"tag") } };
-    show(doc, mode == 1);
+    show_mode(doc, mode);
 }
 
 /// One step in (1) or out (-1) from `zoom`, by tenths from 50% to 300%; step 0 is actual size.
@@ -349,7 +453,8 @@ fn menu_bar(actions: Id) -> Id {
     item(edit, "Select All", c"selectAll:", "a");
     let view = submenu(bar, "View");
     item(view, "Write", c"switchMode:", "1");
-    unsafe { send1::<isize, ()>(item(view, "Preview", c"switchMode:", "2"), c"setTag:", 1) };
+    unsafe { send1::<isize, ()>(item(view, "Split", c"switchMode:", "2"), c"setTag:", 1) };
+    unsafe { send1::<isize, ()>(item(view, "Preview", c"switchMode:", "3"), c"setTag:", 2) };
     unsafe { send1::<Id, ()>(view, c"addItem:", send0::<Id>(class(c"NSMenuItem"), c"separatorItem")) };
     // zoomText:, as zoom: is the window's green button.
     unsafe { send1::<isize, ()>(item(view, "Zoom In", c"zoomText:", "+"), c"setTag:", 1) };
@@ -382,6 +487,7 @@ fn main() {
                 (c"dataOfType:error:", file_data as *const c_void, c"@@:@^@"),
                 (c"makeWindowControllers", make_window as *const c_void, c"v@:"),
                 (c"switchMode:", switch_mode as *const c_void, c"v@:@"),
+                (c"textDidChange:", text_changed as *const c_void, c"v@:@"),
                 (c"zoomText:", zoom_text as *const c_void, c"v@:@"),
                 (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
             ],
@@ -390,6 +496,15 @@ fn main() {
             c"NSWindow",
             c"MDViewerWindow",
             &[(c"setDocumentEdited:", window_set_edited as *const c_void, c"v@:B")],
+        );
+        subclass(
+            c"NSSplitView",
+            c"MDViewerSplit",
+            &[
+                (c"drawDividerInRect:", draw_divider as *const c_void, c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}"),
+                (c"mouseMoved:", split_mouse_moved as *const c_void, c"v@:@"),
+                (c"mouseExited:", split_mouse_exited as *const c_void, c"v@:@"),
+            ],
         );
         subclass(
             c"NSObject",

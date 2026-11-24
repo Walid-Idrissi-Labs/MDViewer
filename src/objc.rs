@@ -8,7 +8,7 @@ pub type Sel = *const c_void;
 
 /// NSRect.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -22,6 +22,14 @@ pub struct Rect {
 pub struct Size {
     pub w: f64,
     pub h: f64,
+}
+
+/// NSPoint.
+#[repr(C)]
+#[derive(Default)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
 }
 
 /// The start of a block's memory: enough to call one that takes an NSInteger.

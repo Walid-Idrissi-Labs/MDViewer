@@ -15,8 +15,10 @@ whole app builds and signs in one short step. There is no Electron and no web se
 
 ## Features
 
-- Write and Preview in one window, with a switch in the title bar.
-- Light and dark mode. Use the sun or moon button next to Write and Preview, or the
+- Write, Split and Preview in one window, with a switch in the title bar. Split starts
+  centred, the divider can be dragged and highlights on hover, and the preview follows the
+  editor as you type.
+- Light and dark mode. Use the sun or moon button next to the mode switch, or the
   MDViewer menu. The app and the rendered page change together.
 - GitHub-flavored Markdown: tables, task lists, footnotes, strikethrough and YAML front
   matter. Front matter is hidden from the rendered page.
@@ -49,8 +51,8 @@ Open any `.md` or `.markdown` file with MDViewer, or drag it onto the icon. To m
 the default app for Markdown files, select a file in Finder, press Command-I, and choose
 MDViewer under "Open with".
 
-Switch between Write and Preview with the control in the title bar, the View menu, or
-Command-1 and Command-2.
+Switch between Write, Split and Preview with the control in the title bar, the View menu,
+or Command-1, Command-2 and Command-3.
 
 ## License
 
