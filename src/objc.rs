@@ -126,6 +126,12 @@ pub fn keep(object: Id, key: &CStr, value: Id) {
     unsafe { objc_setAssociatedObject(object, sel(key), value, 1) } // OBJC_ASSOCIATION_RETAIN_NONATOMIC
 }
 
+/// Keeps `value` with `object` under `key` without retaining it. Use when `object` must not
+/// keep `value` alive, for example to walk back from a web view to its document.
+pub fn keep_unretained(object: Id, key: &CStr, value: Id) {
+    unsafe { objc_setAssociatedObject(object, sel(key), value, 0) } // OBJC_ASSOCIATION_ASSIGN
+}
+
 /// What `keep` left with `object` under `key`, or nil.
 pub fn kept(object: Id, key: &CStr) -> Id {
     unsafe { objc_getAssociatedObject(object, sel(key)) }

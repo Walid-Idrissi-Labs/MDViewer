@@ -18,6 +18,7 @@ whole app builds and signs in one short step. There is no Electron and no web se
 - Write, Split and Preview in one window, with a switch in the title bar. Split starts
   centred, the divider can be dragged and highlights on hover, and the preview follows the
   editor as you type.
+- In Split, the two panes scroll together, anchored at the top of the document.
 - Light and dark mode. Use the sun or moon button next to the mode switch, or the
   MDViewer menu. The app and the rendered page change together.
 - GitHub-flavored Markdown: tables, task lists, footnotes, strikethrough and YAML front
@@ -27,7 +28,8 @@ whole app builds and signs in one short step. There is no Electron and no web se
   are closed. Markdown files open from Finder.
 - Unsaved changes show a `*` before the file name in the title bar, next to the standard
   macOS dot, and closing or quitting asks to save.
-- No JavaScript in previews, so a Markdown file cannot run scripts.
+- Content JavaScript is off, so a Markdown file cannot run scripts. The page runs only the
+  app's small scroll-sync script.
 - A small binary. Release builds are a few hundred kilobytes.
 
 ## Requirements

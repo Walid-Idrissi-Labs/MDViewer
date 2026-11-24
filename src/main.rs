@@ -41,6 +41,32 @@ img { max-width: 100% }
 </style>
 "#;
 
+/// Injected into the preview. It reports the scroll position to native and takes programmatic
+/// scrolls back, so the editor and the page can stay together. Markdown content still has no
+/// JavaScript: the web view turns content scripts off.
+const SCROLL_JS: &str = r#"
+(() => {
+  let quiet = false;
+  window.__mdviewerScrollTo = (fraction) => {
+    quiet = true;
+    const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    window.scrollTo(0, Math.max(0, Math.min(1, fraction)) * max);
+    setTimeout(() => { quiet = false }, 100);
+  };
+  let queued = false;
+  addEventListener('scroll', () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      if (quiet) return;
+      const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      window.webkit.messageHandlers.mdviewerSync.postMessage(max ? window.scrollY / max : 0);
+    });
+  }, { passive: true });
+})();
+"#;
+
 /// NSDocument -readFromData:ofType:error:, before the window exists: holds the text for it.
 extern "C" fn read_file(doc: Id, _: Sel, data: Id, _: Id, error: *mut Id) -> bool {
     unsafe {
@@ -88,14 +114,26 @@ extern "C" fn make_window(doc: Id, _: Sel) {
         send1::<Id, ()>(text, c"setFont:", editor_font(1.0));
         send1::<Id, ()>(text, c"setDelegate:", doc); // textDidChange: refreshes a split preview
         keep(doc, c"editor", editor);
+        let clip: Id = send0(editor, c"contentView");
+        send1::<bool, ()>(clip, c"setPostsBoundsChangedNotifications:", true);
+        send4::<Id, Sel, Id, Id, ()>(send0(class(c"NSNotificationCenter"), c"defaultCenter"), c"addObserver:selector:name:object:", doc, sel(c"splitScrolled:"), ns("NSViewBoundsDidChangeNotification"), clip);
+
+        let scripts: Id = send0(send0(class(c"WKUserContentController"), c"alloc"), c"init");
+        let script: Id = send3(send0(class(c"WKUserScript"), c"alloc"), c"initWithSource:injectionTime:forMainFrameOnly:", ns(SCROLL_JS), 1isize, true); // at document end
+        send1::<Id, ()>(scripts, c"addUserScript:", script);
+        send0::<()>(script, c"release");
+        send2::<Id, Id, ()>(scripts, c"addScriptMessageHandler:name:", app_actions(), ns("mdviewerSync"));
 
         let config: Id = send0(send0(send0(class(c"WKWebViewConfiguration"), c"alloc"), c"init"), c"autorelease");
         send1::<bool, ()>(send0(config, c"defaultWebpagePreferences"), c"setAllowsContentJavaScript:", false); // a markdown file can carry scripts
         let files: Id = send0(send0(send0(class(c"MDViewerFiles"), c"alloc"), c"init"), c"autorelease");
         send2::<Id, Id, ()>(config, c"setURLSchemeHandler:forURLScheme:", files, ns("mdviewer"));
+        send1::<Id, ()>(config, c"setUserContentController:", scripts);
+        send0::<()>(scripts, c"release");
         let preview: Id = send2(send0(class(c"WKWebView"), c"alloc"), c"initWithFrame:configuration:", Rect::default(), config);
         send1::<Id, ()>(preview, c"setNavigationDelegate:", doc);
         keep(doc, c"preview", preview);
+        keep_unretained(preview, c"doc", doc); // the JS scroll message walks back to us
         send0::<()>(preview, c"release");
 
         // Both panes stay in the split view: Write and Preview hide the other one, so the
@@ -209,6 +247,79 @@ extern "C" fn text_changed(doc: Id, _: Sel, _: Id) {
         if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") == 1 {
             load_preview(doc);
         }
+    }
+}
+
+/// A scroll position as the 0..1 fraction of the scrollable range, anchored at the top.
+/// The top stays at 0 and the bottom at 1 whatever the window height is.
+fn scroll_fraction(offset: f64, content: f64, viewport: f64) -> f64 {
+    (offset / (content - viewport).max(1.0)).clamp(0.0, 1.0)
+}
+
+fn editor_clip(doc: Id) -> Id {
+    unsafe { send0(kept(doc, c"editor"), c"contentView") }
+}
+
+fn editor_fraction(doc: Id) -> f64 {
+    unsafe {
+        let bounds: Rect = send0(editor_clip(doc), c"bounds");
+        let content: Rect = send0(send0(kept(doc, c"editor"), c"documentView"), c"frame");
+        scroll_fraction(bounds.y, content.h, bounds.h)
+    }
+}
+
+fn set_editor_scroll(doc: Id, fraction: f64) {
+    unsafe {
+        let clip = editor_clip(doc);
+        let bounds: Rect = send0(clip, c"bounds");
+        let content: Rect = send0(send0(kept(doc, c"editor"), c"documentView"), c"frame");
+        let offset = fraction.clamp(0.0, 1.0) * (content.h - bounds.h).max(0.0);
+        if (bounds.y - offset).abs() < 0.5 {
+            return; // already there: stops the two panes echoing each other
+        }
+        keep(doc, c"syncing", ns("1"));
+        send1::<Point, ()>(clip, c"scrollToPoint:", Point { x: bounds.x, y: offset });
+        send1::<Id, ()>(kept(doc, c"editor"), c"reflectScrolledClipView:", clip);
+        keep(doc, c"syncing", null_mut());
+    }
+}
+
+fn set_web_scroll(doc: Id, fraction: f64) {
+    unsafe {
+        let js = format!("window.__mdviewerScrollTo && window.__mdviewerScrollTo({})", fraction.clamp(0.0, 1.0));
+        send2::<Id, Id, ()>(kept(doc, c"preview"), c"evaluateJavaScript:completionHandler:", ns(&js), null_mut::<c_void>());
+    }
+}
+
+/// The editor's clip view moved, so move the preview unless this is our own programmatic scroll.
+extern "C" fn split_scrolled(doc: Id, _: Sel, _: Id) {
+    unsafe {
+        if !kept(doc, c"syncing").is_null() || send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 1 {
+            return;
+        }
+        set_web_scroll(doc, editor_fraction(doc));
+    }
+}
+
+/// WKNavigationDelegate: after a preview reload, put the page back where the editor is instead
+/// of leaving it at the top.
+extern "C" fn finish_navigation(doc: Id, _: Sel, _: Id, _: Id) {
+    unsafe {
+        if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 0 {
+            set_web_scroll(doc, editor_fraction(doc));
+        }
+    }
+}
+
+/// WKScriptMessageHandler: the preview scrolled, so move the editor to the same place.
+extern "C" fn sync_message(_: Id, _: Sel, _: Id, message: Id) {
+    unsafe {
+        let doc = kept(send0(message, c"webView"), c"doc");
+        if doc.is_null() || send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 1 {
+            return;
+        }
+        let fraction: f64 = send0(send0(message, c"body"), c"doubleValue");
+        set_editor_scroll(doc, fraction);
     }
 }
 
@@ -488,8 +599,10 @@ fn main() {
                 (c"makeWindowControllers", make_window as *const c_void, c"v@:"),
                 (c"switchMode:", switch_mode as *const c_void, c"v@:@"),
                 (c"textDidChange:", text_changed as *const c_void, c"v@:@"),
+                (c"splitScrolled:", split_scrolled as *const c_void, c"v@:@"),
                 (c"zoomText:", zoom_text as *const c_void, c"v@:@"),
                 (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
+                (c"webView:didFinishNavigation:", finish_navigation as *const c_void, c"v@:@@"),
             ],
         );
         subclass(
@@ -509,7 +622,10 @@ fn main() {
         subclass(
             c"NSObject",
             c"MDViewerActions",
-            &[(c"toggleAppearance:", toggle_appearance as *const c_void, c"v@:@")],
+            &[
+                (c"toggleAppearance:", toggle_appearance as *const c_void, c"v@:@"),
+                (c"userContentController:didReceiveScriptMessage:", sync_message as *const c_void, c"v@:@@"),
+            ],
         );
         // Its own class: the web view keeps its scheme handler, and a document there would never be freed.
         subclass(
@@ -547,5 +663,22 @@ mod tests {
         assert_eq!(next_zoom(3.0, 1), 3.0);
         assert_eq!(next_zoom(0.5, -1), 0.5);
         assert_eq!(next_zoom(2.4, 0), 1.0);
+    }
+
+    #[test]
+    fn scroll_fraction_is_top_anchored_at_any_window_size() {
+        use super::scroll_fraction;
+        // Top and bottom line up whatever the viewport height is, so resizing does not
+        // move the anchor.
+        assert_eq!(scroll_fraction(0.0, 2000.0, 500.0), 0.0);
+        assert_eq!(scroll_fraction(1500.0, 2000.0, 500.0), 1.0);
+        assert_eq!(scroll_fraction(750.0, 2000.0, 500.0), 0.5);
+        assert_eq!(scroll_fraction(0.0, 2000.0, 900.0), 0.0);
+        assert_eq!(scroll_fraction(1100.0, 2000.0, 900.0), 1.0);
+        // 40% through the scrollable range stays 40% at either height.
+        assert!((scroll_fraction(600.0, 2000.0, 500.0) - 0.4).abs() < 1e-9);
+        assert!((scroll_fraction(440.0, 2000.0, 900.0) - 0.4).abs() < 1e-9);
+        // A document shorter than the window has nowhere to scroll.
+        assert_eq!(scroll_fraction(0.0, 200.0, 500.0), 0.0);
     }
 }
