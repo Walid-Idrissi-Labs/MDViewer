@@ -32,6 +32,13 @@ pub struct Point {
     pub y: f64,
 }
 
+/// NSRange.
+#[repr(C)]
+pub struct Range {
+    pub location: usize,
+    pub length: usize,
+}
+
 /// The start of a block's memory: enough to call one that takes an NSInteger.
 #[repr(C)]
 pub struct Block {

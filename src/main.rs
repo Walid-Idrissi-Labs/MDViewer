@@ -12,8 +12,8 @@ use std::ptr::{null, null_mut};
 
 const UTF8: usize = 4; // NSUTF8StringEncoding
 
-/// The HTML page for a markdown text, in GitHub's flavor. Colors follow light and dark mode.
-fn page(markdown: &str) -> String {
+/// The rendered body for a markdown text, in GitHub's flavor.
+fn body_html(markdown: &str) -> String {
     use pulldown_cmark::{Options, Parser, html};
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
@@ -21,8 +21,34 @@ fn page(markdown: &str) -> String {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS; // front matter stays out of the page
-    let mut out = String::from(STYLE);
+    let mut out = String::new();
     html::push_html(&mut out, Parser::new_ext(markdown, options));
+    out
+}
+
+/// The whole HTML page for a markdown text. Colors follow light and dark mode.
+fn page(markdown: &str) -> String {
+    format!("{STYLE}{}", body_html(markdown))
+}
+
+/// `s` as a JavaScript double-quoted string literal.
+fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     out
 }
 
@@ -51,6 +77,33 @@ const SCROLL_JS: &str = r#"
     quiet = true;
     const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     window.scrollTo(0, Math.max(0, Math.min(1, fraction)) * max);
+    setTimeout(() => { quiet = false }, 100);
+  };
+  window.__mdviewerUpdateBody = (html) => {
+    const y = window.scrollY;
+    const children = document.body.children;
+    let anchorIndex = 0;
+    let offset = 0;
+    let anchored = false;
+    for (let i = 0; i < children.length; i++) {
+      const box = children[i].getBoundingClientRect();
+      const top = box.top + y;
+      if (top + box.height > y + 1) {
+        anchorIndex = i;
+        offset = y - top;
+        anchored = true;
+        break;
+      }
+    }
+    quiet = true;
+    document.body.innerHTML = html;
+    const anchor = document.body.children[anchorIndex];
+    if (anchored && anchor) {
+      const top = anchor.getBoundingClientRect().top + window.scrollY;
+      window.scrollTo(0, Math.max(0, top + offset));
+    } else {
+      window.scrollTo(0, y);
+    }
     setTimeout(() => { quiet = false }, 100);
   };
   let queued = false;
@@ -203,6 +256,7 @@ extern "C" fn make_window(doc: Id, _: Sel) {
 /// Loads the editor's text into the preview web view.
 fn load_preview(doc: Id) {
     unsafe {
+        keep(doc, c"previewReady", null_mut());
         let web = kept(doc, c"preview");
         let html = page(&string(send0(text_view(doc), c"string")));
         // Relative paths, such as images next to the file, resolve to "mdviewer:" URLs that
@@ -213,9 +267,23 @@ fn load_preview(doc: Id) {
     }
 }
 
+/// Updates a loaded preview in place: no navigation, no blank frame, and the scroll is set in
+/// the same JavaScript turn as the new body, so the page never paints at the top first.
+fn refresh_preview(doc: Id) {
+    unsafe {
+        if kept(doc, c"previewReady").is_null() {
+            return load_preview(doc);
+        }
+        let body = body_html(&string(send0(text_view(doc), c"string")));
+        let js = format!("window.__mdviewerUpdateBody({})", js_string(&body));
+        send2::<Id, Id, ()>(kept(doc, c"preview"), c"evaluateJavaScript:completionHandler:", ns(&js), null_mut::<c_void>());
+    }
+}
+
 /// Puts the editor (0), the rendered text (2), or both side by side (1) in the window.
 fn show_mode(doc: Id, mode: isize) {
     unsafe {
+        keep(doc, c"typing", null_mut());
         send1::<isize, ()>(kept(doc, c"modes"), c"setSelectedSegment:", mode);
         if mode != 0 {
             load_preview(doc);
@@ -241,12 +309,35 @@ fn show_mode(doc: Id, mode: isize) {
 }
 
 /// NSTextViewDelegate: keeps a visible split preview in step with the editor.
-/// shortcut: reloads the whole page on every keystroke; debounce if large documents stutter.
+/// A burst of keystrokes becomes one update, so the page does not redraw on every key.
 extern "C" fn text_changed(doc: Id, _: Sel, _: Id) {
     unsafe {
-        if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") == 1 {
-            load_preview(doc);
+        if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 1 {
+            return;
         }
+        send3::<Id, Sel, Id, ()>(class(c"NSObject"), c"cancelPreviousPerformRequestsWithTarget:selector:object:", doc, sel(c"updatePreview:"), null_mut::<c_void>());
+        send3::<Sel, Id, f64, ()>(doc, c"performSelector:withObject:afterDelay:", sel(c"updatePreview:"), null_mut::<c_void>(), 0.15);
+    }
+}
+
+/// NSTextViewDelegate: the text is about to change, so the scroll the editor may do to keep
+/// the caret visible is not a user scroll and must not move the preview.
+extern "C" fn should_change_text(doc: Id, _: Sel, _: Id, _: Range, _: Id) -> bool {
+    unsafe {
+        if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") == 1 {
+            keep(doc, c"typing", ns("1"));
+        }
+    }
+    true
+}
+
+/// NSTextViewDelegate -updatePreview:, after the typing pause: refresh the rendered body.
+extern "C" fn update_preview(doc: Id, _: Sel, _: Id) {
+    unsafe {
+        if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") == 1 {
+            refresh_preview(doc);
+        }
+        keep(doc, c"typing", null_mut());
     }
 }
 
@@ -291,10 +382,11 @@ fn set_web_scroll(doc: Id, fraction: f64) {
     }
 }
 
-/// The editor's clip view moved, so move the preview unless this is our own programmatic scroll.
+/// The editor's clip view moved, so move the preview unless this is our own programmatic scroll
+/// or the editor is only scrolling to keep the caret in view while typing.
 extern "C" fn split_scrolled(doc: Id, _: Sel, _: Id) {
     unsafe {
-        if !kept(doc, c"syncing").is_null() || send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 1 {
+        if !kept(doc, c"syncing").is_null() || !kept(doc, c"typing").is_null() || send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 1 {
             return;
         }
         set_web_scroll(doc, editor_fraction(doc));
@@ -306,6 +398,7 @@ extern "C" fn split_scrolled(doc: Id, _: Sel, _: Id) {
 extern "C" fn finish_navigation(doc: Id, _: Sel, _: Id, _: Id) {
     unsafe {
         if send0::<isize>(kept(doc, c"modes"), c"selectedSegment") != 0 {
+            keep(doc, c"previewReady", ns("1"));
             set_web_scroll(doc, editor_fraction(doc));
         }
     }
@@ -599,6 +692,8 @@ fn main() {
                 (c"makeWindowControllers", make_window as *const c_void, c"v@:"),
                 (c"switchMode:", switch_mode as *const c_void, c"v@:@"),
                 (c"textDidChange:", text_changed as *const c_void, c"v@:@"),
+                (c"textView:shouldChangeTextInRange:replacementString:", should_change_text as *const c_void, c"B@:@{_NSRange=QQ}@"),
+                (c"updatePreview:", update_preview as *const c_void, c"v@:@"),
                 (c"splitScrolled:", split_scrolled as *const c_void, c"v@:@"),
                 (c"zoomText:", zoom_text as *const c_void, c"v@:@"),
                 (c"webView:decidePolicyForNavigationAction:decisionHandler:", navigate as *const c_void, c"v@:@@@?"),
@@ -680,5 +775,13 @@ mod tests {
         assert!((scroll_fraction(440.0, 2000.0, 900.0) - 0.4).abs() < 1e-9);
         // A document shorter than the window has nowhere to scroll.
         assert_eq!(scroll_fraction(0.0, 200.0, 500.0), 0.0);
+    }
+
+    #[test]
+    fn js_string_escapes_for_a_script_literal() {
+        use super::js_string;
+        assert_eq!(js_string("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        assert_eq!(js_string("\u{2028}\u{2029}"), "\"\\u2028\\u2029\"");
+        assert_eq!(js_string("\u{1}"), "\"\\u0001\"");
     }
 }
